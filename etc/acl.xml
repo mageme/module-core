@@ -11,7 +11,6 @@
                                 <resource id="MageMe_Core::license_view" title="View &amp; Manage License Serials" sortOrder="10">
                                     <resource id="MageMe_Core::license_accept_upgrade" title="Accept Free License Upgrades" sortOrder="10"/>
                                 </resource>
-                                <resource id="MageMe_Core::network_settings" title="Network Settings" sortOrder="20"/>
                             </resource>
                         </resource>
                     </resource>

@@ -1,3 +1,10 @@
+## 2.2.3
+
++ New: Proxy Provider setting: Cloudflare, Fastly or Custom
+- Fix: Security hardening of visitor IP address detection
+* Change: Visitor IP trusted only from a chosen provider or proxy
+* Change: Trusted Proxies setting removed from the admin
+
 ## 2.2.2
 
 - Fix: opening a dialog no longer scrolls the page to the top on a store that also runs EasyQuote 1.7.3 or older, or HidePrice Pro 3.1.3 or older

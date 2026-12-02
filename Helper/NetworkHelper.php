@@ -20,6 +20,8 @@ declare(strict_types=1);
 
 namespace MageMe\Core\Helper;
 
+use MageMe\Core\Model\Network\ProxySettings;
+use MageMe\Core\Model\Network\TrustedProxyList;
 use Magento\Framework\App\Config\ScopeConfigInterface;
 use Magento\Framework\App\Request\Http as HttpRequest;
 use Magento\Framework\HTTP\PhpEnvironment\RemoteAddress;
@@ -27,19 +29,26 @@ use Magento\Framework\HTTP\PhpEnvironment\RemoteAddress;
 /**
  * The visitor's IP address as MageMe modules record it (submissions, quote and price requests).
  *
- * Without trusted proxies it reads like Magento does with the headers Core passes in di.xml: the first of
- * CF-Connecting-IP and X-Forwarded-For that is present (the leftmost address of X-Forwarded-For); when that value is
- * not a valid IP, REMOTE_ADDR. With trusted proxies configured, headers are believed only when the request comes from
- * one of them, and only X-Forwarded-For is read: walking it from the right past the trusted proxies, the first
- * address that is not one of them. An entry that cannot be read ends the walk with REMOTE_ADDR. The result is always
- * a valid IP, or REMOTE_ADDR.
+ * A module passes the configuration paths of its own Trusted Proxies list and Proxy Provider; without them the
+ * settings at mageme/network/* apply. Which provider and list apply to a module is ProxySettings' rule: a module
+ * Proxy Provider without a value follows Core, a module's None trusts no list, and an empty module list falls back
+ * to the list of Core.
+ *
+ * Without a list, the provider connects to the server: a peer from the provider's networks passes the provider's
+ * header, when it has one and it holds a valid IP. With a list, the store's own proxies stand behind the provider:
+ * only they and the server itself (127.0.0.1, ::1) may connect, and the provider's networks are trusted only inside
+ * X-Forwarded-For. From a trusted peer X-Forwarded-For is walked from the right past the store's proxies, the
+ * provider's networks and the server itself, and the first other address is the visitor; an entry that cannot be read
+ * ends the walk with REMOTE_ADDR. A request from any other peer is recorded with REMOTE_ADDR.
  */
 class NetworkHelper
 {
     public const XML_PATH_TRUSTED_PROXIES = 'mageme/network/trusted_proxies';
+    public const XML_PATH_PROXY_PROVIDER  = 'mageme/network/proxy_provider';
+
+    private const LOCAL_ADDRESSES = ['127.0.0.1', '::1'];
 
     private const HEADER_XFF = 'HTTP_X_FORWARDED_FOR';
-    private const HEADER_CF  = 'HTTP_CF_CONNECTING_IP';
 
     private RemoteAddress $remoteAddress;
     private HttpRequest $request;
@@ -52,25 +61,38 @@ class NetworkHelper
         $this->scopeConfig   = $scopeConfig;
     }
 
-    public function getRealIp(): string
+    /**
+     * @param string|null $trustedProxiesPath configuration path of the calling module's own Trusted Proxies list
+     * @param string|null $proxyProviderPath configuration path of the calling module's own Proxy Provider setting
+     */
+    public function getRealIp(?string $trustedProxiesPath = null, ?string $proxyProviderPath = null): string
     {
-        $peer    = $this->validIp((string)$this->request->getServer('REMOTE_ADDR', '')) ?? '';
-        $trusted = $this->getTrustedProxies();
-
-        if ($trusted === []) {
-            // The store's own di.xml may put X-Forwarded-For ahead of the headers Core gives the remote address,
-            // so the Cloudflare header is read here first; like any first header present, an invalid one gives the peer.
-            $cloudflare = trim((string)$this->request->getServer(self::HEADER_CF, ''));
-            if ($cloudflare !== '') {
-                return $this->validIp($cloudflare) ?? $peer;
-            }
-
-            return $this->validIp((string)$this->remoteAddress->getRemoteAddress()) ?? $peer;
+        $peer = $this->validIp((string)$this->request->getServer('REMOTE_ADDR', '')) ?? '';
+        if ($peer === '') {
+            return '';
         }
-        if ($peer === '' || !$this->isTrusted($peer, $trusted)) {
+
+        $settings = ProxySettings::read($this->scopeConfig, $trustedProxiesPath, $proxyProviderPath);
+        $provider = $settings->getProvider();
+        $networks = $provider->getNetworks();
+        $own      = $settings->getList();
+        if ($own === null) {
+            $header = $provider->getClientIpHeader();
+            if ($header !== null && $this->isTrusted($peer, $networks)) {
+                $visitor = $this->validIp((string)$this->request->getServer($header, ''));
+                if ($visitor !== null) {
+                    return $visitor;
+                }
+            }
+            $connecting = array_merge($networks, self::LOCAL_ADDRESSES);
+        } else {
+            $connecting = array_merge($own, self::LOCAL_ADDRESSES);
+        }
+        if (!$this->isTrusted($peer, $connecting)) {
             return $peer;
         }
 
+        $trusted = array_merge($own ?? [], $networks, self::LOCAL_ADDRESSES);
         $chain = array_reverse(explode(',', (string)$this->request->getServer(self::HEADER_XFF, '')));
         foreach ($chain as $candidate) {
             $ip = $this->validIp($this->withoutPort($candidate));
@@ -93,24 +115,7 @@ class NetworkHelper
      */
     public function getTrustedProxies(): array
     {
-        $raw = (string)$this->scopeConfig->getValue(self::XML_PATH_TRUSTED_PROXIES);
-        $entries = preg_split('/[\s,;]+/', $raw, -1, PREG_SPLIT_NO_EMPTY) ?: [];
-
-        return array_values(array_filter($entries, fn(string $entry): bool => $this->isValidEntry($entry)));
-    }
-
-    private function isValidEntry(string $entry): bool
-    {
-        if (strpos($entry, '/') === false) {
-            return $this->validIp($entry) !== null;
-        }
-        [$network, $prefix] = explode('/', $entry, 2);
-        $ip = $this->validIp($network);
-        if ($ip === null || !ctype_digit($prefix)) {
-            return false;
-        }
-
-        return (int)$prefix <= (strpos($ip, ':') === false ? 32 : 128);
+        return TrustedProxyList::entries((string)$this->scopeConfig->getValue(self::XML_PATH_TRUSTED_PROXIES));
     }
 
     /** 203.0.113.9:51234 and [2001:db8::1]:443 as some proxies append them */
